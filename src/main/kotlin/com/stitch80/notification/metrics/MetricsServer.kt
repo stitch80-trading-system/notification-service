@@ -3,6 +3,9 @@ package com.stitch80.notification.metrics
 import com.stitch80.notification.config.MetricsConfig
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.Timer
+import io.micrometer.core.instrument.binder.jvm.*
+import io.micrometer.core.instrument.binder.system.ProcessorMetrics
+import io.micrometer.core.instrument.binder.system.UptimeMetrics
 import io.micrometer.prometheusmetrics.PrometheusConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import io.ktor.http.*
@@ -29,6 +32,19 @@ class MetricsServer(private val config: MetricsConfig) {
     val notificationsFailed: Counter = registry.counter("notification.sent.total", "status", "failed")
     val deliveryLatency: Timer = registry.timer("notification.delivery.latency.seconds")
     val telegramApiErrors: Counter = registry.counter("notification.telegram.api.errors.total")
+
+    init {
+        // JVM binders
+        JvmMemoryMetrics().bindTo(registry)       // heap + non-heap pools
+        JvmGcMetrics().bindTo(registry)           // GC pause duration + count
+        JvmHeapPressureMetrics().bindTo(registry) // GC overhead ratio
+        JvmThreadMetrics().bindTo(registry)       // live, daemon, peak threads
+        ClassLoaderMetrics().bindTo(registry)     // loaded / unloaded classes
+
+        // System binders
+        ProcessorMetrics().bindTo(registry)       // process CPU usage, system CPU usage
+        UptimeMetrics().bindTo(registry)          // process uptime + start time
+    }
 
     fun start() {
         if (!config.enabled) {
