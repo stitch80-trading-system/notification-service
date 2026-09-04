@@ -89,8 +89,9 @@ class SignalConsumer(
         val symbol = record["symbol"].toString()
         val signal = record["signal"].toString()
         val signalTimestamp = record["timestamp"] as Long
+        val signalSource = record["signalSource"]?.toString() ?: "DIVERGENCE_MOMENTUM"
 
-        logger.info { "Received signal: $signal for $symbol (eventId=$eventId)" }
+        logger.info { "Received signal: $signal for $symbol (source=$signalSource, eventId=$eventId)" }
         metrics?.signalsReceived?.increment()
 
         val approvedUsers = userRepo.findAllByStatus(UserStatus.APPROVED)

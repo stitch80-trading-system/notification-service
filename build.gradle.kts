@@ -68,6 +68,13 @@ kotlin {
 
 application {
     mainClass.set("com.stitch80.notification.MainKt")
+
+    // Signal consumer + Telegram long-poll + a 5-connection Hikari pool.
+    // Override without rebuilding: JAVA_OPTS="-Xmx512m" bin/notification-service
+    applicationDefaultJvmArgs = listOf(
+        "-Xmx256m",
+        "-XX:MaxMetaspaceSize=192m"
+    )
 }
 
 tasks.withType<Test> {
