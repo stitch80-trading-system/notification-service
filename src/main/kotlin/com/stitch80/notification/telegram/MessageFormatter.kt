@@ -48,23 +48,11 @@ object MessageFormatter {
         val signalType = record["signalType"].toString()
         val closePrice = record["closePrice"] as Double
         val timestamp = record["timestamp"] as Long
-        val signalSource = record["signalSource"]?.toString()
 
         val emoji = if (signal == "BUY") "\uD83D\uDFE2" else "\uD83D\uDD34"  // 🟢 / 🔴
         val signalTypeFriendly = signalType.replace("_", " ")
             .lowercase()
             .replaceFirstChar { it.uppercase() }
-
-        // Include signal source prefix for non-default strategies
-        val sourcePrefix = when (signalSource) {
-            "EMA_WAVE" -> "\uD83C\uDF0A "  // 🌊
-            else -> ""
-        }
-        val sourceLabel = when (signalSource) {
-            "EMA_WAVE" -> "EMA Wave"
-            "DIVERGENCE_MOMENTUM" -> "Divergence+Momentum"
-            else -> null
-        }
 
         // Determine exchange and display name
         val exchange = detectExchange(symbol)
@@ -74,9 +62,9 @@ object MessageFormatter {
         val priceFmt = if (symbol in SMALL_PRICE_SYMBOLS) smallPriceFormat else priceFormat
 
         val sb = StringBuilder()
-        sb.appendLine("$sourcePrefix$emoji $signal Signal — $displaySymbol ($interval)")
+        sb.appendLine("\uD83C\uDF0A $emoji $signal Signal — $displaySymbol ($interval)")  // 🌊
         sb.appendLine()
-        if (sourceLabel != null) sb.appendLine("Strategy: $sourceLabel")
+        sb.appendLine("Strategy: EMA Wave")
         if (exchange != null) sb.appendLine("Exchange: $exchange")
         sb.appendLine("Type: $signalTypeFriendly")
         sb.appendLine("Price: \$${priceFmt.format(closePrice)}")
