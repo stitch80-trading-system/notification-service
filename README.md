@@ -34,10 +34,26 @@ flowchart LR
 
 - `SignalConsumer` polls the signals topic and sends each signal to every user with status
   `APPROVED`.
-- Deliveries are recorded in `notification_log`, unique on `(event_id, user_id)`. A user who is
-  already logged as `SENT` for an event is skipped, so a redelivered record is not sent twice.
-- Offsets are committed manually, after a polled batch has been processed. A new consumer group
-  starts at the latest offset, so old signals are not replayed to subscribers.
+- Deliveries are recorded in `notification_log`, unique on `(event_id, user_id)`: `SENT` once
+  Telegram accepts the message, otherwise `FAILED`. A user who is already logged as `SENT` for an
+  event is skipped, so a redelivered record is not sent twice.
+- A send that fails for a transient reason (network error, HTTP 5xx, 429 or 420) is attempted up
+  to 3 times, waiting 1 s and then 2 s, or longer if Telegram asks for it. A rejection of the
+  message or the user (400, 403 and other 4xx) is not retried.
+- No send or retry delay starts more than 60 s after a polled batch began. What is left, including a
+  send that Telegram asks to delay beyond that, is read again, after a pause of at most 60 s.
+- A rejected or malformed bot token (401, 404) or a conflicting use of the bot (409) marks nothing
+  as `FAILED`: the signal is read again every 5 s until the fault is repaired. The stalled signals
+  are then delivered late; each message carries the signal's own timestamp.
+- Offsets are committed manually. If a record cannot be processed (for example, the database is
+  unreachable, or the schema registry is unreachable, refuses the credentials or limits the rate),
+  only the records before it are committed, and it is read again after 5 s. A record that can never
+  be processed (no value, a missing or mistyped field, undecodable bytes, a schema the registry does
+  not have) is logged and skipped; any other deserialization failure is read again. A failed commit is
+  logged and the consumer carries on. A new consumer group starts at the latest offset, so old
+  signals are not replayed to subscribers.
+- A symbol with a builder-dex prefix such as `XYZ:GOLD` is named by its coin, with the full symbol
+  kept in the message.
 - `TelegramBot` uses long polling, so no inbound endpoint is needed for Telegram. Messages are
   plain text.
 - User state is kept in `notification_users`:
@@ -74,8 +90,13 @@ Defaults are in [`src/main/resources/application.conf`](src/main/resources/appli
 | `database.password` | `DB_PASSWORD` | local development value |
 | `telegram.bot-token` | `TELEGRAM_BOT_TOKEN` | none, required |
 | `telegram.admin-ids` | `TELEGRAM_ADMIN_IDS` (comma-separated) | empty |
+| `delivery.max-attempts` | `DELIVERY_MAX_ATTEMPTS` | `3` |
+| `delivery.initial-backoff-ms` | `DELIVERY_INITIAL_BACKOFF_MS` (doubles after each retry) | `1000` |
 | `health.port` | `HEALTH_PORT` | `8188` |
 | `metrics.port` | `METRICS_PORT` | `8091` |
+
+`delivery.max-attempts` must be at least 1, the backoff must not be negative, and the delays
+together must not exceed 30 s; otherwise the service does not start.
 
 [`.env.example`](.env.example) lists the variables with placeholder values, for example
 `TELEGRAM_BOT_TOKEN=your_telegram_bot_token` and `TELEGRAM_ADMIN_IDS=123456789,987654321`.
@@ -100,9 +121,11 @@ set -a; . ./.env; set +a
 ./gradlew run
 ```
 
-`./gradlew test` runs the unit tests only. They cover message formatting, the disclaimer and the
-consumer's readiness flag, and need no Kafka, database or Telegram access. Signal delivery, the
-repository and the bot handlers have no tests.
+`./gradlew test` runs the unit tests only. They cover message formatting, the disclaimer, signal
+delivery (retries, deadlines and offset handling, with a mock Kafka consumer), the delivery
+settings, the delivery log statement and the consumer's
+readiness flag, and need no Kafka, database or Telegram access. The bot command
+handlers have no tests, and no test runs SQL against a database.
 
 Endpoints while running:
 
@@ -115,13 +138,20 @@ Endpoints while running:
 
 - In the default configuration no signals reach this service: the signal engine ships with
   `ema-wave.forward-signals = false` (`EMA_WAVE_FORWARD_SIGNALS`).
-- Telegram send failures are only partly detected. The result of the send call is not checked, so
-  a message that Telegram rejected is still logged as `SENT` and is not retried.
-- If processing a record fails (for example, the database is unreachable), the error is logged and
-  the offset is still committed, so that signal is not delivered later.
-- Asset display names and the Hyperliquid label are matched on bare coin names such as `GOLD`.
-  Symbols with a builder-dex prefix such as `XYZ:GOLD` are shown as is, without an exchange line.
-- Price formatting uses the JVM default locale.
+- A message that still fails after the retries is logged as `FAILED` and is not sent later, so a
+  Telegram outage with quick error responses loses the signals that arrive during it.
+- Delivery is at-least-once, and a user can get a message twice. A send that timed out after
+  Telegram had accepted the message is retried. A send not yet written to `notification_log` (the
+  database is failing) is remembered in memory only, so it is repeated if the service restarts.
+- Users are served one after another on one thread, so one slow send delays all the others. While
+  attempts hang for so long that the retries do not fit in a batch, the signal is read again
+  instead of being marked `FAILED`, and later signals wait behind it.
+- Worst case between two Kafka polls is about 225 s, within `max.poll.interval.ms` (300 s): 60 s
+  batch deadline, one attempt of 45 s (15 s each to connect, write and read), a 60 s offset commit
+  and a 60 s pause; these do not all occur on one path. Database queries that are slow but succeed
+  are not bounded. The Telegram library offers no limit on a whole call, so an attempt that tries
+  several addresses or gets its response in small pieces can take longer. If the consumer is dropped
+  from the group for that, it rejoins and reads from the last commit.
 
 ## License
 

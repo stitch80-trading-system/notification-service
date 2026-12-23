@@ -31,7 +31,7 @@ fun main() {
     val telegramBot = TelegramBot(config.telegram, userRepo).create()
 
     // Kafka consumer
-    val signalConsumer = SignalConsumer(config.kafka, userRepo, telegramBot, metricsServer)
+    val signalConsumer = SignalConsumer(config.kafka, userRepo, telegramBot, metricsServer, config.delivery)
 
     // Health server (needs references to consumer and repo for health checks)
     val healthServer = HealthServer(config.health, userRepo, signalConsumer)

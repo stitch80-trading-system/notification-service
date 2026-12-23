@@ -13,9 +13,14 @@ import com.stitch80.notification.config.TelegramConfig
 import com.stitch80.notification.user.UserRepository
 import com.stitch80.notification.user.UserStatus
 import mu.KotlinLogging
-import org.apache.avro.generic.GenericRecord
 
 private val logger = KotlinLogging.logger {}
+
+/**
+ * The library sets the client's connect, read and write timeouts to this plus 10 s, each, and has
+ * no overall call timeout.
+ */
+private const val SEND_TIMEOUT_SECONDS = 5
 
 /**
  * Telegram bot handling user commands and admin approval flow.
@@ -30,7 +35,14 @@ class TelegramBot(
 ) {
     private lateinit var bot: Bot
 
+    /** Sends signals only: a bot of its own, so that long polling does not dictate its timeouts. */
+    internal lateinit var sender: Bot
+
     fun create(): TelegramBot {
+        sender = bot {
+            token = config.botToken
+            timeout = SEND_TIMEOUT_SECONDS
+        }
         bot = bot {
             token = config.botToken
             timeout = config.pollingTimeoutSeconds
@@ -94,9 +106,11 @@ class TelegramBot(
      * Sends a signal notification to a specific user.
      * Called by the Kafka consumer for each approved user.
      */
-    fun sendSignalNotification(telegramId: Long, record: GenericRecord) {
-        val message = MessageFormatter.formatSignal(record)
-        sendMessage(telegramId, message)
+    fun sendSignalNotification(telegramId: Long, message: String): SendResult = try {
+        sender.sendMessage(chatId = ChatId.fromId(telegramId), text = message).toSendResult()
+    } catch (e: Exception) {
+        // The library lets some failures escape as exceptions, e.g. an error response with an empty body
+        SendResult.Retryable(e.javaClass.simpleName)
     }
 
     // ── Admin Dispatch Helpers ──
