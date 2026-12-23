@@ -9,6 +9,7 @@ import io.confluent.kafka.serializers.KafkaAvroDeserializer
 import io.confluent.kafka.serializers.KafkaAvroDeserializerConfig
 import mu.KotlinLogging
 import org.apache.avro.generic.GenericRecord
+import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
@@ -29,13 +30,18 @@ class SignalConsumer(
     private val config: KafkaConfig,
     private val userRepo: UserRepository,
     private val telegramBot: TelegramBot,
-    private val metrics: MetricsServer?
+    private val metrics: MetricsServer?,
+    private val createConsumer: (Properties) -> Consumer<String, GenericRecord> = { KafkaConsumer(it) }
 ) : AutoCloseable {
 
     private val running = AtomicBoolean(false)
-    private lateinit var consumer: KafkaConsumer<String, GenericRecord>
+    private lateinit var consumer: Consumer<String, GenericRecord>
 
-    private fun buildConsumer(): KafkaConsumer<String, GenericRecord> {
+    /** Written by the polling thread only; KafkaConsumer must not be called from other threads. */
+    @Volatile
+    private var assigned = false
+
+    private fun buildConsumer(): Consumer<String, GenericRecord> {
         val props = Properties().apply {
             put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, config.bootstrapServers)
             put(ConsumerConfig.GROUP_ID_CONFIG, config.consumerGroup)
@@ -47,7 +53,7 @@ class SignalConsumer(
             put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false)
             put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 10)
         }
-        return KafkaConsumer(props)
+        return createConsumer(props)
     }
 
     /**
@@ -62,6 +68,7 @@ class SignalConsumer(
         try {
             while (running.get()) {
                 val records = consumer.poll(Duration.ofMillis(1000))
+                assigned = consumer.assignment().isNotEmpty()
                 if (records.isEmpty) continue
 
                 for (record in records) {
@@ -79,6 +86,7 @@ class SignalConsumer(
                 logger.error(e) { "Signal consumer encountered an error" }
             }
         } finally {
+            assigned = false
             consumer.close()
             logger.info { "Signal consumer closed" }
         }
@@ -89,7 +97,7 @@ class SignalConsumer(
         val symbol = record["symbol"].toString()
         val signal = record["signal"].toString()
         val signalTimestamp = record["timestamp"] as Long
-        val signalSource = record["signalSource"]?.toString() ?: "DIVERGENCE_MOMENTUM"
+        val signalSource = record["signalSource"]?.toString() ?: "UNKNOWN"
 
         logger.info { "Received signal: $signal for $symbol (source=$signalSource, eventId=$eventId)" }
         metrics?.signalsReceived?.increment()
@@ -128,13 +136,7 @@ class SignalConsumer(
     /**
      * Returns true if the consumer has been assigned partitions.
      */
-    fun hasAssignment(): Boolean {
-        return try {
-            running.get() && ::consumer.isInitialized && consumer.assignment().isNotEmpty()
-        } catch (_: Exception) {
-            false
-        }
-    }
+    fun hasAssignment(): Boolean = running.get() && assigned
 
     override fun close() {
         running.set(false)

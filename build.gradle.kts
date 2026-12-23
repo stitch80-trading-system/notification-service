@@ -79,4 +79,7 @@ application {
 
 tasks.withType<Test> {
     useJUnitPlatform()
+    // MessageFormatter uses the default locale for number separators
+    systemProperty("user.language", "en")
+    systemProperty("user.country", "US")
 }

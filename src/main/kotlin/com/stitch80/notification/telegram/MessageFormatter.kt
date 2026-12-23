@@ -92,7 +92,7 @@ object MessageFormatter {
         sb.appendLine()
         sb.appendLine("\u23F0 ${timeFormat.format(Instant.ofEpochMilli(timestamp))} UTC")  // ⏰
 
-        return sb.toString().trimEnd()
+        return sb.toString().trimEnd() + "\n\n" + BotMessages.DISCLAIMER
     }
 
     /**
