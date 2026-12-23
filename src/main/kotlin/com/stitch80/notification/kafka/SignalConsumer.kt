@@ -27,11 +27,20 @@ import org.apache.kafka.common.errors.RecordDeserializationException
 import org.apache.kafka.common.errors.TimeoutException
 import org.apache.kafka.common.serialization.StringDeserializer
 import java.nio.BufferUnderflowException
+import java.sql.SQLException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = KotlinLogging.logger {}
+
+/** Longest accepted text field. The columns are TEXT, so this only rejects what cannot be a signal. */
+private const val MAX_FIELD_LENGTH = 64
+
+private val UUID_FORMAT = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+/** Upper bound for the recorded delivery latency. */
+private val MAX_LATENCY: Duration = Duration.ofDays(7)
 
 /** Schema Registry error code. */
 private const val SCHEMA_NOT_FOUND = 40403
@@ -79,6 +88,9 @@ class SignalConsumer(
      * a failed one whose record is not finished. Used by the polling thread only.
      */
     private val outcomes = HashMap<Delivery, Outcome>()
+
+    /** Users of an unfinished record who have to wait before the next send. Polling thread only. */
+    private val deferrals = HashMap<Delivery, Deferral>()
 
     /** Events of unfinished records that are already in the received count. Polling thread only. */
     private val counted = HashSet<String>()
@@ -198,6 +210,7 @@ class SignalConsumer(
      */
     private fun forgetUnfinished() {
         outcomes.clear()
+        deferrals.clear()
         counted.clear()
     }
 
@@ -218,56 +231,156 @@ class SignalConsumer(
         val eventId = event.eventId
 
         logger.info { "Received signal: ${event.signal} for ${event.symbol} (source=${event.source}, eventId=$eventId)" }
-        if (counted.add(eventId)) metrics?.signalsReceived?.increment()
+        if (counted.add(eventId)) measure { signalsReceived.increment() }
 
+        try {
+            deliver(event, deadline)
+        } catch (e: RejectedData) {
+            logger.error(e) {
+                "Skipping the record at partition ${record.partition()}, offset ${record.offset()}: " +
+                    "the database rejects its data"
+            }
+        }
+
+        outcomes.keys.removeAll { it.eventId == eventId }
+        deferrals.keys.removeAll { it.eventId == eventId }
+        counted.remove(eventId)
+    }
+
+    /**
+     * One pass over the approved users. Returns when each has an outcome, and throws [Deferred] if
+     * some still have to be sent to.
+     */
+    private fun deliver(event: SignalEvent, deadline: Long) {
+        val eventId = event.eventId
         val approvedUsers = userRepo.findAllByStatus(UserStatus.APPROVED)
         if (approvedUsers.isEmpty()) {
             logger.debug { "No approved users to notify for signal $eventId" }
         }
 
+        // When the first of the waiting users may be tried again
+        var nextAttemptAt: Long? = null
+        var previousRateLimited = false
+        // Set if the previous user was deferred
+        var previousDeferral: Deferral? = null
+
         for (user in approvedUsers) {
-            val delivery = Delivery(eventId, user.id)
-            val known = outcomes[delivery]
+            val key = Delivery(eventId, user.id)
+            val known = outcomes[key]
             if (known != null) {
-                if (!known.logged) log(delivery, event, known)
+                if (!known.logged) log(key, event, known)
+                continue
+            }
+
+            val waiting = deferrals[key]
+            if (waiting != null && nanoTime() - waiting.notBefore < 0) {
+                nextAttemptAt = minOf(nextAttemptAt ?: waiting.notBefore, waiting.notBefore)
                 continue
             }
 
             // Dedup check — skip if already sent
-            if (userRepo.isNotificationSent(eventId, user.id)) {
+            if (storing { userRepo.isNotificationSent(eventId, user.id) }) {
                 logger.debug { "Skipping duplicate notification: eventId=$eventId, userId=${user.id}" }
                 continue
             }
 
-            val outcome = when (val result = send(user.telegramId, event.message, deadline)) {
-                is SendResult.Delivered -> {
-                    metrics?.notificationsSent?.increment()
+            // Set if the next attempt for this user does not fit in the batch
+            var wait: Duration? = null
+            val result = try {
+                send(user.telegramId, event.message, deadline)
+            } catch (e: Postponed) {
+                wait = e.wait
+                e.failure
+            }
 
-                    // Track delivery latency
-                    val latencyMs = System.currentTimeMillis() - event.timestamp
-                    metrics?.deliveryLatency?.record(Duration.ofMillis(latencyMs))
-
-                    logger.debug { "Notification sent to ${user.telegramId} for signal $eventId" }
-                    Outcome("SENT")
+            val rateLimited = result is SendResult.Retryable && result.rateLimited
+            if (rateLimited && previousRateLimited) {
+                // The limit is on the bot, not on these users, so it does not count against them
+                // Due again at once: if the next pass skipped that user, the following one would
+                // look like a single limited chat and its count would rise
+                previousDeferral?.let {
+                    it.count--
+                    it.notBefore = nanoTime()
                 }
-                // Not the user's fault: keep the record until the bot works again
-                is SendResult.ServiceFailure -> error("Telegram refuses the bot: ${result.reason}")
-                is SendResult.Permanent, is SendResult.Retryable -> {
-                    metrics?.notificationsFailed?.increment()
-                    logger.error { "Failed to send notification to ${user.telegramId} for signal $eventId: $result" }
-                    Outcome("FAILED")
+                throw Deferred(maxOf(wait ?: Duration.ZERO, REDELIVERY_PAUSE), "two users in a row are rate limited")
+            }
+            previousRateLimited = rateLimited
+            previousDeferral = null
+
+            // With delivery unknown every further attempt may be a duplicate, so the cap bounds the
+            // attempts themselves; a rate limit is known not to have delivered
+            val ambiguous = result is SendResult.Ambiguous
+            if (wait != null || ambiguous) {
+                val deferral = deferrals.getOrPut(key) { Deferral() }
+                val allowed = if (ambiguous) delivery.maxDeferrals - 1 else delivery.maxDeferrals
+                if (deferral.count < allowed) {
+                    val delay = wait
+                        ?: minOf(REDELIVERY_PAUSE.multipliedBy(1L shl minOf(deferral.count, 4)), MAX_DEFERRAL_PAUSE)
+                    deferral.count++
+                    deferral.notBefore = nanoTime() + delay.toNanos()
+                    previousDeferral = deferral
+                    nextAttemptAt = minOf(nextAttemptAt ?: deferral.notBefore, deferral.notBefore)
+                    logger.warn { "Deferring the send to ${user.telegramId} for signal $eventId: $result" }
+                    continue
                 }
             }
-            outcomes[delivery] = outcome
-            log(delivery, event, outcome)
+
+            val outcome = when (result) {
+                is SendResult.Delivered -> Outcome("SENT")
+                // Not the user's fault: keep the record until the bot works again
+                is SendResult.ServiceFailure -> error("Telegram refuses the bot: ${result.reason}")
+                is SendResult.Permanent, is SendResult.Retryable, is SendResult.Ambiguous -> Outcome("FAILED")
+            }
+            // Remembered first: from here on nothing may cause a second send
+            outcomes[key] = outcome
+            try {
+                log(key, event, outcome)
+            } finally {
+                report(user.telegramId, event, result)
+            }
         }
 
-        outcomes.keys.removeAll { it.eventId == eventId }
-        counted.remove(eventId)
+        nextAttemptAt?.let {
+            throw Deferred(Duration.ofNanos(maxOf(0, it - nanoTime())), "some users are waiting for a retry delay")
+        }
+    }
+
+    private fun report(telegramId: Long, event: SignalEvent, result: SendResult) {
+        if (result == SendResult.Delivered) {
+            measure { notificationsSent.increment() }
+
+            // Track delivery latency
+            val latencyMs = (System.currentTimeMillis() - event.timestamp).coerceIn(0, MAX_LATENCY.toMillis())
+            measure { deliveryLatency.record(Duration.ofMillis(latencyMs)) }
+
+            logger.debug { "Notification sent to $telegramId for signal ${event.eventId}" }
+        } else {
+            measure { notificationsFailed.increment() }
+            logger.error { "Failed to send notification to $telegramId for signal ${event.eventId}: $result" }
+        }
+    }
+
+    /** A failing meter must not disturb delivery. */
+    private fun measure(update: MetricsServer.() -> Unit) {
+        try {
+            metrics?.update()
+        } catch (e: Exception) {
+            logger.warn(e) { "Could not update a metric" }
+        }
+    }
+
+    /** Runs a statement that carries values of the record; SQLState class 22 means they are invalid. */
+    private fun <T> storing(statement: () -> T): T = try {
+        statement()
+    } catch (e: SQLException) {
+        if (e.sqlState?.startsWith("22") == true) throw RejectedData(e)
+        throw e
     }
 
     private fun log(delivery: Delivery, event: SignalEvent, outcome: Outcome) {
-        userRepo.logNotification(delivery.eventId, delivery.userId, event.symbol, event.signal, outcome.status)
+        storing {
+            userRepo.logNotification(delivery.eventId, delivery.userId, event.symbol, event.signal, outcome.status)
+        }
         outcome.logged = true
         // A SENT row is enough to recognise the delivery from now on
         if (outcome.status == "SENT") outcomes.remove(delivery)
@@ -277,22 +390,33 @@ class SignalConsumer(
     private fun parse(value: GenericRecord?): SignalEvent {
         requireNotNull(value) { "Record has no value" }
         fun required(field: String): Any = requireNotNull(value[field]) { "Missing field $field" }
+        // Rejects what the database would refuse on every redelivery
+        fun text(field: String): String = required(field).toString().also {
+            require(it.isNotBlank() && it.length <= MAX_FIELD_LENGTH && '\u0000' !in it) { "Invalid field $field" }
+        }
 
-        required("interval")
-        required("signalType")
+        text("interval")
+        text("signalType")
+        val eventId = text("eventId")
+        require(UUID_FORMAT.matches(eventId)) { "eventId is not a UUID" }
+        val timestamp = required("timestamp") as Long
+        // No upper bound: a host clock running behind would make every signal look too new
+        require(timestamp > 0) { "Implausible timestamp $timestamp" }
         return SignalEvent(
-            eventId = required("eventId").toString(),
-            symbol = required("symbol").toString(),
-            signal = required("signal").toString(),
-            timestamp = required("timestamp") as Long,
+            eventId = eventId,
+            symbol = text("symbol"),
+            signal = text("signal"),
+            timestamp = timestamp,
             source = value.schema.getField("signalSource")?.let { value["signalSource"]?.toString() } ?: "UNKNOWN",
             message = MessageFormatter.formatSignal(value)
         )
     }
 
     /**
-     * Sends a message, retrying transient failures with doubling delays. Returns the last outcome,
-     * or throws [Deferred] if the next attempt or its delay does not fit before [deadline].
+     * Sends a message, retrying transient failures with doubling delays. Returns a final answer.
+     * When the attempts are used up, or the next delay does not fit before [deadline], throws
+     * [Postponed] for a rate limit and [Deferred] otherwise. Also throws [Deferred] if no time is
+     * left to send at all.
      */
     private fun send(telegramId: Long, message: String, deadline: Long): SendResult {
         var backoff = delivery.initialBackoff
@@ -303,14 +427,18 @@ class SignalConsumer(
 
             val result = telegramBot.sendSignalNotification(telegramId, message)
             attempts++
-            if (result != SendResult.Delivered) metrics?.telegramApiErrors?.increment()
+            if (result != SendResult.Delivered) measure { telegramApiErrors.increment() }
             val failure = result as? SendResult.Retryable ?: return result
-            if (attempts >= delivery.maxAttempts) return result
 
             val wait = maxOf(backoff, failure.retryAfter ?: Duration.ZERO)
-            // A rate limit often applies to the whole bot, so a long one must not fail this user
-            if (wait >= Duration.ofNanos(deadline - nanoTime())) {
-                throw Deferred(wait, "retrying ${failure.reason} does not fit in this batch")
+            val exhausted = attempts >= delivery.maxAttempts
+            if (exhausted || wait >= Duration.ofNanos(deadline - nanoTime())) {
+                if (failure.rateLimited) throw Postponed(wait, failure)
+                // A timeout, network error or 5xx is not about this chat, so nobody is failed for it
+                throw Deferred(
+                    if (exhausted) maxOf(REDELIVERY_PAUSE, failure.retryAfter ?: Duration.ZERO) else wait,
+                    "Telegram did not accept the message after $attempts attempts: ${failure.reason}"
+                )
             }
 
             logger.warn { "Send to $telegramId failed (${failure.reason}), retrying in ${wait.toMillis()} ms" }
@@ -369,6 +497,13 @@ class SignalConsumer(
     private data class Delivery(val eventId: String, val userId: Long)
 
     private class Outcome(val status: String, var logged: Boolean = false)
+
+    private class Deferral(var notBefore: Long = 0, var count: Int = 0)
+
+    /** A rate limited user has to wait before the next attempt. */
+    private class Postponed(val wait: Duration, val failure: SendResult.Retryable) : RuntimeException()
+
+    private class RejectedData(cause: SQLException) : RuntimeException(cause)
 
     /** The batch cannot go on in time; [wait] is how long to stay away before trying again. */
     private class Deferred(val wait: Duration, reason: String) : RuntimeException(reason)

@@ -15,6 +15,11 @@ class DeliveryConfigTest {
     fun `rejects fewer than one attempt`() = assertRejected(0, 1000)
 
     @Test
+    fun `rejects fewer than one deferral`() {
+        assertThatThrownBy { DeliveryConfig(maxDeferrals = 0) }.isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
     fun `rejects a negative backoff`() = assertRejected(3, -1)
 
     @Test

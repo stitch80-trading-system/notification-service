@@ -95,10 +95,12 @@ data class TelegramConfig(
 /** Retrying of a signal message that Telegram did not accept for a transient reason. */
 data class DeliveryConfig(
     val maxAttempts: Int = 3,
-    val initialBackoff: Duration = Duration.ofSeconds(1)
+    val initialBackoff: Duration = Duration.ofSeconds(1),
+    val maxDeferrals: Int = 5
 ) {
     init {
         require(maxAttempts >= 1) { "delivery.max-attempts (DELIVERY_MAX_ATTEMPTS) must be at least 1" }
+        require(maxDeferrals >= 1) { "delivery.max-deferrals (DELIVERY_MAX_DEFERRALS) must be at least 1" }
         require(!initialBackoff.isNegative) {
             "delivery.initial-backoff-ms (DELIVERY_INITIAL_BACKOFF_MS) must not be negative"
         }
@@ -114,7 +116,8 @@ data class DeliveryConfig(
 
         fun from(config: Config) = DeliveryConfig(
             maxAttempts = config.getInt("max-attempts"),
-            initialBackoff = Duration.ofMillis(config.getLong("initial-backoff-ms"))
+            initialBackoff = Duration.ofMillis(config.getLong("initial-backoff-ms")),
+            maxDeferrals = config.getInt("max-deferrals")
         )
     }
 }

@@ -1,5 +1,11 @@
 package com.stitch80.notification.kafka
 
+import java.net.InetSocketAddress
+import com.sun.net.httpserver.HttpServer
+import com.github.kotlintelegrambot.bot
+import java.util.UUID
+import com.github.kotlintelegrambot.entities.ChatId
+import com.stitch80.notification.config.DeliveryConfig
 import com.stitch80.notification.metrics.MetricsServer
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.apache.kafka.common.errors.RebalanceInProgressException
@@ -89,14 +95,20 @@ class SignalDeliveryTest {
         every { signalsReceived } returns received
     }
 
-    private val consumer = SignalConsumer(
-        config, userRepo, telegramBot, metrics,
-        pause = {
-            pauses += it
-            now += it.toNanos()
-        },
-        nanoTime = { now }
-    ) { kafka }
+    private var deliveryConfig = DeliveryConfig()
+
+    private val consumer by lazy {
+        SignalConsumer(
+            config, userRepo, telegramBot, metrics, deliveryConfig,
+            pause = {
+                pauses += it
+                now += it.toNanos()
+            },
+            nanoTime = { now }
+        ) { kafka }
+    }
+
+    private fun uuid(name: String) = UUID.nameUUIDFromBytes(name.toByteArray()).toString()
 
     private val delivered = TelegramBotResult.Success(mockk<Message>())
     private val serverError = TelegramBotResult.Error.TelegramApi(500, "Internal Server Error")
@@ -179,9 +191,9 @@ class SignalDeliveryTest {
         every { api.sendMessage(chatId = any(), text = any()) } returns
             TelegramBotResult.Error.TelegramApi(403, "Forbidden: bot was blocked by the user")
 
-        run({ add(0, signal("e1")) })
+        run({ add(0, signal(uuid("e1"))) })
 
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "FAILED") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "FAILED") }
         verify(exactly = 0) { userRepo.logNotification(any(), any(), any(), any(), "SENT") }
     }
 
@@ -189,31 +201,64 @@ class SignalDeliveryTest {
     fun `a transient failure is retried with growing delays until delivered`() {
         telegramReturns(serverError, serverError, delivered)
 
-        run({ add(0, signal("e1")) })
+        run({ add(0, signal(uuid("e1"))) })
 
         verify(exactly = 3) { api.sendMessage(chatId = any(), text = any()) }
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "SENT") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "SENT") }
         assertThat(pauses).containsExactly(Duration.ofSeconds(1), Duration.ofSeconds(2))
     }
 
+    /** Every attempt of the first pass fails; the record must wait, not fail. */
+    private fun assertOutageKeepsRecord(failure: TelegramBotResult<Message>) {
+        approved(1)
+        telegramReturns(failure, failure, failure, delivered)
+
+        run(
+            redeliver,
+            {
+                assertThat(committed()).isEqualTo(0)
+                noFailedRows()
+                redeliver()
+            },
+            { assertThat(committed()).isEqualTo(1) }
+        )
+
+        sends(4)
+        assertThat(apiErrors.count()).isEqualTo(3.0)
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "SENT") }
+        assertThat(pauses).containsExactly(Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(5))
+    }
+
     @Test
-    fun `retries stop after three attempts and the failure is logged once`() {
-        telegramReturns(serverError)
+    fun `fast server errors never fail the user`() =
+        assertOutageKeepsRecord(TelegramBotResult.Error.TelegramApi(502, "Bad Gateway"))
 
-        run({ add(0, signal("e1")) })
+    @Test
+    fun `connection errors never fail the user`() =
+        assertOutageKeepsRecord(TelegramBotResult.Error.Unknown(ConnectException("Connection refused")))
 
-        verify(exactly = 3) { api.sendMessage(chatId = any(), text = any()) }
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "FAILED") }
+    @Test
+    fun `a rate limit that uses up the attempts is deferred, not failed`() =
+        assertRateLimitDeferred(TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 1"))
+
+    private fun assertRateLimitDeferred(limit: TelegramBotResult<Message>) {
+        approved(1)
+        telegramReturns(limit, limit, limit, delivered)
+
+        run(redeliver, redeliver, { assertThat(committed()).isEqualTo(1) })
+
+        sends(4)
+        noFailedRows()
     }
 
     @Test
     fun `a permanent failure is not retried`() {
         telegramReturns(TelegramBotResult.Error.TelegramApi(400, "Bad Request: chat not found"))
 
-        run({ add(0, signal("e1")) })
+        run({ add(0, signal(uuid("e1"))) })
 
         verify(exactly = 1) { api.sendMessage(chatId = any(), text = any()) }
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "FAILED") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "FAILED") }
         assertThat(pauses).isEmpty()
     }
 
@@ -221,7 +266,7 @@ class SignalDeliveryTest {
     fun `the retry_after of a rate limit is honoured`() {
         telegramReturns(TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 7"), delivered)
 
-        run({ add(0, signal("e1")) })
+        run({ add(0, signal(uuid("e1"))) })
 
         assertThat(pauses).containsExactly(Duration.ofSeconds(7))
     }
@@ -232,7 +277,7 @@ class SignalDeliveryTest {
         val sent = mutableSetOf<Pair<String, Long>>()
         var databaseDown = true
         every { userRepo.isNotificationSent(any(), any()) } answers {
-            if (databaseDown && firstArg<String>() == "e1" && secondArg<Long>() == 2L) {
+            if (databaseDown && firstArg<String>() == uuid("e1") && secondArg<Long>() == 2L) {
                 databaseDown = false
                 throw SQLException("connection refused")
             }
@@ -245,15 +290,15 @@ class SignalDeliveryTest {
 
         run(
             {
-                add(0, signal("e0"))
-                add(1, signal("e1"))
-                add(2, signal("e2"))
+                add(0, signal(uuid("e0")))
+                add(1, signal(uuid("e1")))
+                add(2, signal(uuid("e2")))
             },
             {
                 assertThat(committed()).isEqualTo(1)
                 assertThat(kafka.position(partition)).isEqualTo(1)
-                add(1, signal("e1"))
-                add(2, signal("e2"))
+                add(1, signal(uuid("e1")))
+                add(2, signal(uuid("e2")))
             },
             { assertThat(committed()).isEqualTo(3) }
         )
@@ -267,15 +312,15 @@ class SignalDeliveryTest {
     @Test
     fun `records that can never be processed are skipped`() {
         telegramReturns(delivered)
-        val incomplete = signal("bad").apply { put("eventId", null) }
-        val wrongType = signal("bad").apply { put("closePrice", "n/a") }
+        val incomplete = signal(uuid("bad")).apply { put("eventId", null) }
+        val wrongType = signal(uuid("bad")).apply { put("closePrice", "n/a") }
 
         run(
             {
                 add(0, null)
                 add(1, incomplete)
                 add(2, wrongType)
-                add(3, signal("e1"))
+                add(3, signal(uuid("e1")))
             },
             { assertThat(committed()).isEqualTo(4) }
         )
@@ -292,11 +337,11 @@ class SignalDeliveryTest {
             { throw RecordDeserializationException(partition, 0, "bad bytes", SerializationException("Unknown magic byte!")) },
             {
                 assertThat(committed()).isEqualTo(1)
-                add(1, signal("e1"))
+                add(1, signal(uuid("e1")))
             }
         )
 
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "SENT") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "SENT") }
     }
 
     @Test
@@ -308,7 +353,7 @@ class SignalDeliveryTest {
             if (failures-- > 0) throw SQLException("read-only transaction")
             rows += lastArg<String>()
         }
-        val redeliver = { add(0, signal("e1")) }
+        val redeliver = { add(0, signal(uuid("e1"))) }
 
         run(
             redeliver, redeliver, redeliver, redeliver,
@@ -328,12 +373,12 @@ class SignalDeliveryTest {
         telegramTakes(Duration.ofSeconds(45))
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 sends(2)
                 assertThat(committed()).isEqualTo(0)
                 assertThat(kafka.position(partition)).isEqualTo(0)
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             },
             { assertThat(committed()).isEqualTo(1) }
         )
@@ -348,8 +393,8 @@ class SignalDeliveryTest {
 
         run(
             {
-                add(0, signal("e1"))
-                add(1, signal("e2"))
+                add(0, signal(uuid("e1")))
+                add(1, signal(uuid("e2")))
             },
             {
                 assertThat(committed()).isEqualTo(1)
@@ -365,17 +410,18 @@ class SignalDeliveryTest {
         telegramReturns(TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 90"), delivered)
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 assertThat(committed()).isEqualTo(0)
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             },
+            { add(0, signal(uuid("e1"))) },
             { assertThat(committed()).isEqualTo(1) }
         )
 
         noFailedRows()
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "SENT") }
-        assertThat(pauses).containsExactly(Duration.ofSeconds(60))
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "SENT") }
+        assertThat(pauses).containsExactly(Duration.ofSeconds(60), Duration.ofSeconds(30))
     }
 
     @Test
@@ -387,11 +433,11 @@ class SignalDeliveryTest {
             if (calls++ == 0) TelegramBotResult.Error.TelegramApi(403, "Forbidden: user is deactivated") else delivered
         }
 
-        run({ add(0, signal("e1")) }, { add(0, signal("e1")) })
+        run({ add(0, signal(uuid("e1"))) }, { add(0, signal(uuid("e1"))) })
 
         sends(2)
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, any(), any(), "FAILED") }
-        verify(exactly = 1) { userRepo.logNotification("e1", 2, any(), any(), "SENT") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "FAILED") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 2, any(), any(), "SENT") }
     }
 
     @Test
@@ -400,12 +446,12 @@ class SignalDeliveryTest {
         commitError = CommitFailedException()
 
         run(
-            { add(0, signal("e1")) },
-            { add(1, signal("e2")) },
+            { add(0, signal(uuid("e1"))) },
+            { add(1, signal(uuid("e2"))) },
             { assertThat(committed()).isEqualTo(2) }
         )
 
-        verify(exactly = 1) { userRepo.logNotification("e2", 1, "BTCUSDT", "BUY", "SENT") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e2"), 1, "BTCUSDT", "BUY", "SENT") }
     }
 
     @Test
@@ -415,10 +461,10 @@ class SignalDeliveryTest {
         commitError = TimeoutException("commit timed out")
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 assertThat(kafka.position(partition)).isEqualTo(0)
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             }
         )
 
@@ -434,10 +480,10 @@ class SignalDeliveryTest {
         } andThen listOf(user(1))
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 kafka.rebalance(listOf(partition))
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             }
         )
 
@@ -452,10 +498,10 @@ class SignalDeliveryTest {
         run(
             {
                 kafka.rebalance(listOf(partition, other))
-                add(0, signal("a0"))
-                add(1, signal("a1"))
-                kafka.addRecord(ConsumerRecord<String, GenericRecord>("signals", 1, 0, null, signal("b0")))
-                kafka.addRecord(ConsumerRecord<String, GenericRecord>("signals", 1, 1, null, signal("b1")))
+                add(0, signal(uuid("a0")))
+                add(1, signal(uuid("a1")))
+                kafka.addRecord(ConsumerRecord<String, GenericRecord>("signals", 1, 0, null, signal(uuid("b0"))))
+                kafka.addRecord(ConsumerRecord<String, GenericRecord>("signals", 1, 1, null, signal(uuid("b1"))))
             },
             {
                 listOf(partition, other).forEach {
@@ -473,16 +519,16 @@ class SignalDeliveryTest {
         telegramReturns(TelegramBotResult.Error.TelegramApi(401, "Unauthorized"), delivered)
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 assertThat(committed()).isEqualTo(0)
                 verify(exactly = 0) { userRepo.logNotification(any(), any(), any(), any(), any()) }
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             },
             { assertThat(committed()).isEqualTo(1) }
         )
 
-        verify(exactly = 1) { userRepo.logNotification("e1", 1, "BTCUSDT", "BUY", "SENT") }
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "SENT") }
     }
 
     @Test
@@ -503,7 +549,7 @@ class SignalDeliveryTest {
         commitError = rejection
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             { assertThat(kafka.position(partition)).isEqualTo(0) }
         )
     }
@@ -528,8 +574,8 @@ class SignalDeliveryTest {
         )
 
         run(
-            { add(0, signal("e1")) },
-            { add(1, signal("e2")) }
+            { add(0, signal(uuid("e1"))) },
+            { add(1, signal(uuid("e2"))) }
         )
 
         assertThat(apiErrors.count()).isEqualTo(3.0)
@@ -540,9 +586,9 @@ class SignalDeliveryTest {
         telegramReturns(delivered)
         every { userRepo.findAllByStatus(UserStatus.APPROVED) } throws SQLException("down") andThenThrows
             SQLException("down") andThen listOf(user(1))
-        val redeliver = { add(0, signal("e1")) }
+        val redeliver = { add(0, signal(uuid("e1"))) }
 
-        run(redeliver, redeliver, redeliver, { add(1, signal("e2")) })
+        run(redeliver, redeliver, redeliver, { add(1, signal(uuid("e2"))) })
 
         assertThat(received.count()).isEqualTo(2.0)
     }
@@ -555,11 +601,11 @@ class SignalDeliveryTest {
         every { userRepo.logNotification(any(), any(), any(), any(), any()) } throws SQLException("down")
 
         run(
-            { add(0, signal("e1")) },
+            { add(0, signal(uuid("e1"))) },
             {
                 afterFailure()
                 writtenElsewhere = true
-                add(0, signal("e1"))
+                add(0, signal(uuid("e1")))
             }
         )
 
@@ -575,6 +621,302 @@ class SignalDeliveryTest {
         commitError = CommitFailedException()
 
         assertPendingWriteForgotten {}
+    }
+
+    // ── Records and outcomes that must not be sent twice or block the partition ──
+
+    @Test
+    fun `a delivery is recorded even if the metrics fail`() {
+        val broken = IllegalStateException("meter")
+        every { metrics.signalsReceived } throws broken
+        every { metrics.notificationsSent } throws broken
+        every { metrics.deliveryLatency } throws broken
+        telegramReturns(delivered)
+
+        run(
+            { add(0, signal(uuid("e1"))) },
+            { add(0, signal(uuid("e1"))) },
+            { assertThat(committed()).isEqualTo(1) }
+        )
+
+        sends(1)
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, "BTCUSDT", "BUY", "SENT") }
+    }
+
+    /** A record with one field replaced is skipped, and the one after it is delivered. */
+    private fun assertUnprocessable(field: String, value: Any) {
+        telegramReturns(delivered)
+        val bad = signal(uuid("bad")).apply { put(field, value) }
+
+        run(
+            {
+                add(0, bad)
+                add(1, signal(uuid("e1")))
+            },
+            { assertThat(committed()).isEqualTo(2) }
+        )
+
+        sends(1)
+        verify(exactly = 1) { userRepo.logNotification(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `skips a timestamp that is not positive`() = assertUnprocessable("timestamp", 0L)
+
+    @Test
+    fun `delivers a signal dated ahead of the host clock`() {
+        telegramReturns(delivered)
+        val ahead = System.currentTimeMillis() + Duration.ofDays(2).toMillis()
+
+        run({ add(0, signal(uuid("e1")).apply { put("timestamp", ahead) }) })
+
+        sends(1)
+    }
+
+    @Test
+    fun `skips an event id that is not a UUID`() = assertUnprocessable("eventId", "1-1-1-1-1")
+
+    @Test
+    fun `skips a NUL character in the symbol`() = assertUnprocessable("symbol", "BTC\u0000USDT")
+
+    @Test
+    fun `skips a blank signal`() = assertUnprocessable("signal", " ")
+
+    @Test
+    fun `skips an oversized symbol`() = assertUnprocessable("symbol", "X".repeat(65))
+
+    @Test
+    fun `a record the database rejects as bad data is skipped`() {
+        telegramReturns(delivered)
+        every { userRepo.isNotificationSent(uuid("bad"), any()) } throws SQLException("invalid byte", "22021")
+
+        run(
+            {
+                add(0, signal(uuid("bad")))
+                add(1, signal(uuid("e1")))
+            },
+            { assertThat(committed()).isEqualTo(2) }
+        )
+
+        sends(1)
+        assertThat(pauses).isEmpty()
+    }
+
+    @Test
+    fun `a lost database connection keeps the record`() {
+        telegramReturns(delivered)
+        every { userRepo.isNotificationSent(any(), any()) } throws SQLException("connection lost", "08006")
+
+        run(
+            { add(0, signal(uuid("e1"))) },
+            { assertThat(committed()).isEqualTo(0) }
+        )
+
+        sends(0)
+    }
+
+    private val rateLimited = TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 60")
+
+    /** Each chat answers from its own list; the last answer repeats. */
+    private fun chatsReturn(vararg answers: Pair<Long, List<TelegramBotResult<Message>>>) {
+        answers.forEach { (chat, results) ->
+            every { api.sendMessage(chatId = ChatId.fromId(chat), text = any()) } returnsMany results
+        }
+    }
+
+    private fun sendsTo(chat: Long, count: Int) =
+        verify(exactly = count) { api.sendMessage(chatId = ChatId.fromId(chat), text = any()) }
+
+    private fun approved(count: Long) {
+        every { userRepo.findAllByStatus(UserStatus.APPROVED) } returns (1L..count).map(::user)
+        val sent = mutableSetOf<Pair<String, Long>>()
+        every { userRepo.isNotificationSent(any(), any()) } answers { firstArg<String>() to secondArg<Long>() in sent }
+        every { userRepo.logNotification(any(), any(), any(), any(), "SENT") } answers {
+            sent += firstArg<String>() to secondArg<Long>()
+        }
+    }
+
+    private val redeliver = { add(0, signal(uuid("e1"))) }
+
+    @Test
+    fun `one rate limited chat does not delay the others and is retried later`() {
+        approved(3)
+        chatsReturn(101L to listOf(rateLimited, delivered), 102L to listOf(delivered), 103L to listOf(delivered))
+
+        run(
+            redeliver,
+            {
+                sendsTo(102, 1)
+                sendsTo(103, 1)
+                assertThat(committed()).isEqualTo(0)
+                redeliver()
+            },
+            { assertThat(committed()).isEqualTo(1) }
+        )
+
+        sendsTo(101, 2)
+        sendsTo(102, 1)
+        noFailedRows()
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "SENT") }
+    }
+
+    @Test
+    fun `a chat is not tried again before its wait is over`() {
+        approved(2)
+        val longLimit = TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 90")
+        chatsReturn(101L to listOf(longLimit, delivered), 102L to listOf(delivered))
+
+        run(redeliver, redeliver, { sendsTo(101, 1); redeliver() }, { assertThat(committed()).isEqualTo(1) })
+
+        sendsTo(101, 2)
+        assertThat(pauses).containsExactly(Duration.ofSeconds(60), Duration.ofSeconds(30))
+    }
+
+    @Test
+    fun `a chat that stays rate limited is marked FAILED after the deferral cap`() {
+        deliveryConfig = DeliveryConfig(maxDeferrals = 2)
+        approved(2)
+        chatsReturn(101L to listOf(rateLimited), 102L to listOf(delivered))
+
+        run(redeliver, redeliver, redeliver, { assertThat(committed()).isEqualTo(1) })
+
+        sendsTo(101, 3)
+        sendsTo(102, 1)
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "FAILED") }
+    }
+
+    @Test
+    fun `two rate limited chats in a row defer the record without failing anyone`() {
+        deliveryConfig = DeliveryConfig(maxDeferrals = 1)
+        approved(3)
+        chatsReturn(101L to listOf(rateLimited), 102L to listOf(rateLimited), 103L to listOf(delivered))
+
+        run(
+            redeliver,
+            {
+                sendsTo(103, 0)
+                redeliver()
+            },
+            redeliver,
+            redeliver,
+            { assertThat(committed()).isEqualTo(0) }
+        )
+
+        sendsTo(103, 0)
+        noFailedRows()
+    }
+
+    @Test
+    fun `connect timeouts never count against the deferral cap`() {
+        deliveryConfig = DeliveryConfig(maxDeferrals = 1)
+        approved(1)
+        var down = true
+        every { api.sendMessage(chatId = any(), text = any()) } answers {
+            now += Duration.ofSeconds(30).toNanos()
+            if (down) TelegramBotResult.Error.Unknown(SocketTimeoutException("Connect timed out")) else delivered
+        }
+
+        run(
+            redeliver, redeliver, redeliver, redeliver,
+            {
+                assertThat(committed()).isEqualTo(0)
+                down = false
+                redeliver()
+            },
+            { assertThat(committed()).isEqualTo(1) }
+        )
+
+        noFailedRows()
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "SENT") }
+    }
+
+    /** Sends through the real library to a local server that answers every request with [body]. */
+    private fun assertUnreadableReplyCountsAsSent(body: String) {
+        var requests = 0
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            requests++
+            exchange.requestBody.readBytes()
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(200, if (bytes.isEmpty()) -1L else bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        telegramBot.sender = bot {
+            token = "test"
+            timeout = 0
+            apiUrl = "http://127.0.0.1:${server.address.port}/"
+        }
+
+        try {
+            run(redeliver, redeliver, { assertThat(committed()).isEqualTo(1) })
+        } finally {
+            server.stop(0)
+        }
+
+        assertThat(requests).isEqualTo(1)
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "SENT") }
+        noFailedRows()
+    }
+
+    @Test
+    fun `an accepted reply without a result counts as sent`() = assertUnreadableReplyCountsAsSent("""{"ok":true}""")
+
+    @Test
+    fun `an accepted reply with an unexpected field type counts as sent`() =
+        assertUnreadableReplyCountsAsSent("""{"ok":true,"result":{"message_id":"abc"}}""")
+
+    @Test
+    fun `an accepted reply with an empty body counts as sent`() = assertUnreadableReplyCountsAsSent("")
+
+    @Test
+    fun `an accepted reply in HTML counts as sent`() = assertUnreadableReplyCountsAsSent("<html>ok</html>")
+
+    @Test
+    fun `a read timeout gets one attempt per pass and fails at the cap`() {
+        approved(1)
+        telegramReturns(TelegramBotResult.Error.Unknown(SocketTimeoutException("timeout")))
+
+        run(redeliver, redeliver, redeliver, redeliver, redeliver, { assertThat(committed()).isEqualTo(1) })
+
+        sends(5)
+        verify(exactly = 1) { userRepo.logNotification(uuid("e1"), 1, any(), any(), "FAILED") }
+        assertThat(pauses).containsExactly(*listOf(5L, 10L, 20L, 40L).map(Duration::ofSeconds).toTypedArray())
+    }
+
+    @Test
+    fun `a lasting bot-wide limit longer than the pause cap fails nobody`() {
+        deliveryConfig = DeliveryConfig(maxDeferrals = 2)
+        approved(2)
+        val long = TelegramBotResult.Error.TelegramApi(429, "Too Many Requests: retry after 300")
+        chatsReturn(101L to listOf(long), 102L to listOf(long))
+
+        run(*Array(30) { redeliver }, { assertThat(committed()).isEqualTo(0) })
+
+        noFailedRows()
+    }
+
+    @Test
+    fun `a bot-wide limit without any delay still pauses before the next pass`() {
+        deliveryConfig = DeliveryConfig(initialBackoff = Duration.ZERO)
+        approved(2)
+        telegramReturns(TelegramBotResult.Error.TelegramApi(429, "Too Many Requests"))
+
+        run(redeliver, {})
+
+        assertThat(pauses.last()).isEqualTo(Duration.ofSeconds(5))
+    }
+
+    @Test
+    fun `a refused bot does not count against the deferral cap`() {
+        deliveryConfig = DeliveryConfig(maxDeferrals = 1)
+        approved(1)
+        val refused = TelegramBotResult.Error.TelegramApi(401, "Unauthorized")
+        chatsReturn(101L to listOf(refused, refused, refused, delivered))
+
+        run(redeliver, redeliver, redeliver, redeliver, { assertThat(committed()).isEqualTo(1) })
+
+        noFailedRows()
     }
 
     // ── Deserialization failures, as raised by the real deserializer ──
