@@ -2,11 +2,13 @@ package com.stitch80.notification.config
 
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
+import java.time.Duration
 
 data class AppConfig(
     val kafka: KafkaConfig,
     val database: DatabaseConfig,
     val telegram: TelegramConfig,
+    val delivery: DeliveryConfig,
     val health: HealthConfig,
     val metrics: MetricsConfig
 ) {
@@ -17,6 +19,7 @@ data class AppConfig(
                 kafka = KafkaConfig.from(config.getConfig("kafka")),
                 database = DatabaseConfig.from(config.getConfig("database")),
                 telegram = TelegramConfig.from(config.getConfig("telegram")),
+                delivery = DeliveryConfig.from(config.getConfig("delivery")),
                 health = HealthConfig.from(config.getConfig("health")),
                 metrics = MetricsConfig.from(config.getConfig("metrics"))
             )
@@ -86,6 +89,36 @@ data class TelegramConfig(
                 pollingTimeoutSeconds = config.getInt("polling-timeout-seconds")
             )
         }
+    }
+}
+
+/** Retrying of a signal message that Telegram did not accept for a transient reason. */
+data class DeliveryConfig(
+    val maxAttempts: Int = 3,
+    val initialBackoff: Duration = Duration.ofSeconds(1),
+    val maxDeferrals: Int = 5
+) {
+    init {
+        require(maxAttempts >= 1) { "delivery.max-attempts (DELIVERY_MAX_ATTEMPTS) must be at least 1" }
+        require(maxDeferrals >= 1) { "delivery.max-deferrals (DELIVERY_MAX_DEFERRALS) must be at least 1" }
+        require(!initialBackoff.isNegative) {
+            "delivery.initial-backoff-ms (DELIVERY_INITIAL_BACKOFF_MS) must not be negative"
+        }
+        // A send whose delays cannot fit in one poll batch would be deferred again and again
+        val delays = (1L shl minOf(maxAttempts - 1, 30)) - 1
+        require(delays == 0L || initialBackoff.toMillis() <= MAX_TOTAL_BACKOFF_MS / delays) {
+            "delivery.max-attempts and delivery.initial-backoff-ms add up to more than $MAX_TOTAL_BACKOFF_MS ms of delays"
+        }
+    }
+
+    companion object {
+        private const val MAX_TOTAL_BACKOFF_MS = 30_000L
+
+        fun from(config: Config) = DeliveryConfig(
+            maxAttempts = config.getInt("max-attempts"),
+            initialBackoff = Duration.ofMillis(config.getLong("initial-backoff-ms")),
+            maxDeferrals = config.getInt("max-deferrals")
+        )
     }
 }
 

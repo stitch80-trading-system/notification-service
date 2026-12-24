@@ -124,12 +124,18 @@ class UserRepository(config: DatabaseConfig) : AutoCloseable {
         }
     }
 
+    /**
+     * Records the outcome of a delivery. There is one row per (event, user): a later attempt updates
+     * a FAILED row, and a SENT row is final.
+     */
     fun logNotification(eventId: String, userId: Long, symbol: String, signal: String, status: String) {
         dataSource.connection.use { conn ->
             conn.prepareStatement(
                 """INSERT INTO notification_log (event_id, user_id, symbol, signal, status, sent_at)
                    VALUES (?, ?, ?, ?, ?, now())
-                   ON CONFLICT (event_id, user_id) DO NOTHING"""
+                   ON CONFLICT (event_id, user_id)
+                   DO UPDATE SET status = EXCLUDED.status, sent_at = EXCLUDED.sent_at
+                   WHERE notification_log.status <> 'SENT'"""
             ).use { stmt ->
                 stmt.setString(1, eventId)
                 stmt.setLong(2, userId)

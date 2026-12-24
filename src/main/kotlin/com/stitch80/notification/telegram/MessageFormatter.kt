@@ -2,9 +2,11 @@ package com.stitch80.notification.telegram
 
 import org.apache.avro.generic.GenericRecord
 import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /**
  * Formats signal events into Telegram-friendly messages.
@@ -12,10 +14,12 @@ import java.time.format.DateTimeFormatter
  */
 object MessageFormatter {
 
-    private val priceFormat = DecimalFormat("#,##0.00")
-    private val smallPriceFormat = DecimalFormat("#,##0.0000") // for forex (EUR ~1.15)
-    private val pctFormat = DecimalFormat("0.00")
-    private val timeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneOffset.UTC)
+    // Fixed symbols, so that messages do not depend on the locale of the host
+    private val numberSymbols = DecimalFormatSymbols.getInstance(Locale.US)
+    private val priceFormat = DecimalFormat("#,##0.00", numberSymbols)
+    private val smallPriceFormat = DecimalFormat("#,##0.0000", numberSymbols) // for forex (EUR ~1.15)
+    private val pctFormat = DecimalFormat("0.00", numberSymbols)
+    private val timeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US).withZone(ZoneOffset.UTC)
 
     /** Symbols that trade at low absolute prices where 4 decimals are needed. */
     private val SMALL_PRICE_SYMBOLS = setOf("EUR", "GBP", "JPY", "DXY", "COPPER", "NATGAS")
@@ -55,11 +59,19 @@ object MessageFormatter {
             .replaceFirstChar { it.uppercase() }
 
         // Determine exchange and display name
+        // A builder-dex symbol is "DEX:COIN"; assets are known by the coin
+        val coin = symbol.substringAfter(':')
+        val prefixed = coin != symbol
         val exchange = detectExchange(symbol)
-        val displaySymbol = ASSET_NAMES[symbol] ?: symbol
+        val assetName = ASSET_NAMES[coin]
+        val displaySymbol = when {
+            assetName == null -> symbol
+            prefixed -> "$assetName ($symbol)"
+            else -> assetName
+        }
 
         // Choose price formatter based on asset
-        val priceFmt = if (symbol in SMALL_PRICE_SYMBOLS) smallPriceFormat else priceFormat
+        val priceFmt = if (coin in SMALL_PRICE_SYMBOLS) smallPriceFormat else priceFormat
 
         val sb = StringBuilder()
         sb.appendLine("\uD83C\uDF0A $emoji $signal Signal — $displaySymbol ($interval)")  // 🌊
@@ -97,9 +109,11 @@ object MessageFormatter {
 
     /**
      * Detects which exchange the signal comes from based on the symbol.
-     * Binance symbols end with "USDT"; everything else is Hyperliquid.
+     * The event carries no exchange, so it is derived: only Hyperliquid has builder-dex prefixes,
+     * Binance symbols end with "USDT", and known coin names are Hyperliquid.
      */
     private fun detectExchange(symbol: String): String? = when {
+        ':' in symbol -> "Hyperliquid"
         symbol.endsWith("USDT") -> "Binance"
         symbol in ASSET_NAMES -> "Hyperliquid"
         else -> null // Don't show exchange for unknown symbols

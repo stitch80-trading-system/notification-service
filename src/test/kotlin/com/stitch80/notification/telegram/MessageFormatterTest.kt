@@ -5,6 +5,7 @@ import org.apache.avro.generic.GenericData
 import org.apache.avro.generic.GenericRecord
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import java.util.Locale
 
 class MessageFormatterTest {
 
@@ -110,5 +111,49 @@ class MessageFormatterTest {
         )
 
         assertThat(message).doesNotContain("Exchange:", "Stop Loss:", "TP1:")
+    }
+
+    @Test
+    fun `names a builder-dex symbol by its coin and keeps the full symbol`() {
+        val gold = MessageFormatter.formatSignal(signal(symbol = "XYZ:GOLD"))
+        val unnamed = MessageFormatter.formatSignal(signal(symbol = "XYZ:NVDA"))
+        val forex = MessageFormatter.formatSignal(signal(symbol = "XYZ:EUR", closePrice = 1.1525))
+
+        assertThat(gold).contains("Signal — Gold (XYZ:GOLD) (4h)", "Exchange: Hyperliquid")
+        assertThat(unnamed).contains("Signal — XYZ:NVDA (4h)", "Exchange: Hyperliquid")
+        assertThat(forex).contains("Signal — EUR/USD (XYZ:EUR) (4h)", "Price: ${'$'}1.1525")
+    }
+
+    @Test
+    fun `renders numbers with a decimal point whatever the default locale`() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.GERMANY)
+        try {
+            val message = formatWithFreshFormatter(signal(extra = stopLoss))
+
+            assertThat(message).contains("Price: ${'$'}65,000.50", "Stop Loss: ${'$'}63,700.49", "-2.00%")
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    /**
+     * MessageFormatter builds its number formats when its class is initialised, which another test
+     * may already have done, so it is loaded again in its own class loader.
+     */
+    private fun formatWithFreshFormatter(record: GenericRecord): String {
+        val name = MessageFormatter::class.java.name
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(className: String, resolve: Boolean): Class<*> {
+                if (className != name) return super.loadClass(className, resolve)
+                return findLoadedClass(className) ?: run {
+                    val bytes = parent.getResourceAsStream(className.replace('.', '/') + ".class")!!.use { it.readBytes() }
+                    defineClass(className, bytes, 0, bytes.size)
+                }
+            }
+        }
+        val formatter = loader.loadClass(name)
+        val instance = formatter.getField("INSTANCE").get(null)
+        return formatter.getMethod("formatSignal", GenericRecord::class.java).invoke(instance, record) as String
     }
 }
