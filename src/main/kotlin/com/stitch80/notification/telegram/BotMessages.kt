@@ -8,6 +8,11 @@ package com.stitch80.notification.telegram
  */
 object BotMessages {
 
+    // ── Disclaimer ──
+
+    /** Closes every signal notification, /start reply and approval message. */
+    const val DISCLAIMER = "Example project. Not financial advice. Do not trade on this."
+
     // ── Access control ──
 
     const val NOT_AUTHORIZED = "\u26D4 You are not authorized to perform this action."
@@ -16,17 +21,21 @@ object BotMessages {
 
     const val ACCESS_SUBMITTED =
         "\uD83D\uDCE8 Your access request has been submitted.\n" +
-                "An admin will review it shortly. You'll be notified once approved."
+                "An admin will review it shortly. You'll be notified once approved." +
+                "\n\n$DISCLAIMER"
 
-    const val ACCESS_PENDING = "\u23F3 Your access request is still pending admin approval."
+    const val ACCESS_PENDING = "\u23F3 Your access request is still pending admin approval.\n\n$DISCLAIMER"
 
-    const val ALREADY_APPROVED = "\u2705 You are already approved and receiving signal notifications."
+    const val ALREADY_APPROVED =
+        "\u2705 You are already approved and receiving signal notifications.\n\n$DISCLAIMER"
 
-    const val REACTIVATED = "\u2705 Welcome back! You are now receiving signal notifications again."
+    const val REACTIVATED =
+        "\u2705 Welcome back! You are now receiving signal notifications again.\n\n$DISCLAIMER"
 
     const val ACCESS_RESUBMITTED =
         "\uD83D\uDCE8 Your access request has been re-submitted.\n" +
-                "An admin will review it shortly."
+                "An admin will review it shortly." +
+                "\n\n$DISCLAIMER"
 
     // ── /stop ──
 
@@ -43,7 +52,8 @@ object BotMessages {
     // ── Admin notifications to users ──
 
     const val USER_APPROVED_NOTIFY =
-        "\u2705 Your access has been approved! You will now receive trading signal notifications."
+        "\u2705 Your access has been approved! You will now receive trading signal notifications." +
+                "\n\n$DISCLAIMER"
 
     const val USER_REJECTED_NOTIFY = "\u274C Your access request has been rejected."
 

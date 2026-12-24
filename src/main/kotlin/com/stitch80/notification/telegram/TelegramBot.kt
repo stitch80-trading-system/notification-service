@@ -13,9 +13,14 @@ import com.stitch80.notification.config.TelegramConfig
 import com.stitch80.notification.user.UserRepository
 import com.stitch80.notification.user.UserStatus
 import mu.KotlinLogging
-import org.apache.avro.generic.GenericRecord
 
 private val logger = KotlinLogging.logger {}
+
+/**
+ * The library sets the client's connect, read and write timeouts to this plus 10 s, each, and has
+ * no overall call timeout.
+ */
+private const val SEND_TIMEOUT_SECONDS = 5
 
 /**
  * Telegram bot handling user commands and admin approval flow.
@@ -26,11 +31,21 @@ private val logger = KotlinLogging.logger {}
  */
 class TelegramBot(
     private val config: TelegramConfig,
-    private val userRepo: UserRepository
+    private val userRepo: UserRepository,
+    private val nanoTime: () -> Long = System::nanoTime
 ) {
-    private lateinit var bot: Bot
+    internal lateinit var bot: Bot
+
+    /** Sends signals only: a bot of its own, so that long polling does not dictate its timeouts. */
+    internal lateinit var sender: Bot
+
+    private val throttle = ReplyThrottle(nanoTime)
 
     fun create(): TelegramBot {
+        sender = bot {
+            token = config.botToken
+            timeout = SEND_TIMEOUT_SECONDS
+        }
         bot = bot {
             token = config.botToken
             timeout = config.pollingTimeoutSeconds
@@ -64,8 +79,8 @@ class TelegramBot(
                 }
 
                 command("users") {
-                    requireAdmin(message.chat.id, message.from?.id) ?: return@command
-                    handleListUsers(message.chat.id)
+                    val adminId = requireAdmin(message.chat.id, message.from?.id) ?: return@command
+                    handleListUsers(message.chat.id, adminId)
                 }
 
                 callbackQuery("approve") {
@@ -94,9 +109,11 @@ class TelegramBot(
      * Sends a signal notification to a specific user.
      * Called by the Kafka consumer for each approved user.
      */
-    fun sendSignalNotification(telegramId: Long, record: GenericRecord) {
-        val message = MessageFormatter.formatSignal(record)
-        sendMessage(telegramId, message)
+    fun sendSignalNotification(telegramId: Long, message: String): SendResult = try {
+        sender.sendMessage(chatId = ChatId.fromId(telegramId), text = message).toSendResult()
+    } catch (e: Exception) {
+        // The library lets some failures escape as exceptions, e.g. an error response with an empty body
+        sendFailure(e)
     }
 
     // ── Admin Dispatch Helpers ──
@@ -127,7 +144,7 @@ class TelegramBot(
     private fun requireAdmin(chatId: Long, fromId: Long?): Long? {
         val adminId = fromId ?: return null
         if (!config.isAdmin(adminId)) {
-            sendMessage(chatId, BotMessages.NOT_AUTHORIZED)
+            if (accepts(adminId)) sendMessage(chatId, BotMessages.NOT_AUTHORIZED)
             return null
         }
         return adminId
@@ -152,7 +169,8 @@ class TelegramBot(
 
     // ── Command Handlers ──
 
-    private fun handleStart(chatId: Long, telegramId: Long, username: String?, firstName: String?) {
+    internal fun handleStart(chatId: Long, telegramId: Long, username: String?, firstName: String?) {
+        if (!accepts(telegramId)) return
         val user = userRepo.findByTelegramId(telegramId)
         if (user == null) {
             // New user — create as PENDING and notify admins
@@ -184,7 +202,8 @@ class TelegramBot(
         }
     }
 
-    private fun handleStop(chatId: Long, telegramId: Long) {
+    internal fun handleStop(chatId: Long, telegramId: Long) {
+        if (!accepts(telegramId)) return
         val user = userRepo.findByTelegramId(telegramId)
         if (user == null || user.status != UserStatus.APPROVED) {
             sendMessage(chatId, BotMessages.NOT_SUBSCRIBED)
@@ -195,7 +214,8 @@ class TelegramBot(
         logger.info { "User $telegramId unsubscribed" }
     }
 
-    private fun handleStatus(chatId: Long, telegramId: Long) {
+    internal fun handleStatus(chatId: Long, telegramId: Long) {
+        if (!accepts(telegramId)) return
         val user = userRepo.findByTelegramId(telegramId)
         if (user == null) {
             sendMessage(chatId, BotMessages.NOT_REGISTERED)
@@ -247,7 +267,7 @@ class TelegramBot(
         logger.info { "Admin $adminId revoked user $targetId" }
     }
 
-    private fun handleListUsers(chatId: Long) {
+    private fun handleListUsers(chatId: Long, adminId: Long) {
         val users = userRepo.findAll()
         if (users.isEmpty()) {
             sendMessage(chatId, BotMessages.NO_USERS)
@@ -318,6 +338,12 @@ class TelegramBot(
             )
         }
     }
+
+    /**
+     * A user other than an admin is served at most one command a second. The others are ignored
+     * whole, without a change of state, so the last reply a user saw always matches their state.
+     */
+    private fun accepts(userId: Long): Boolean = config.isAdmin(userId) || throttle.allow(userId)
 
     private fun sendMessage(chatId: Long, text: String) {
         try {
